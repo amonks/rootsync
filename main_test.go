@@ -277,6 +277,20 @@ func TestAdd(t *testing.T) {
 			errMsg:  "path must be within source directory",
 		},
 		{
+			name:    "sibling prefix directory outside source",
+			path:    srcDir + "-sibling/evil.txt",
+			setup:   func() {},
+			wantErr: true,
+			errMsg:  "path must be within source directory",
+		},
+		{
+			name:    "source directory itself",
+			path:    srcDir,
+			setup:   func() {},
+			wantErr: true,
+			errMsg:  "path must be within source directory",
+		},
+		{
 			name:    "nonexistent path",
 			path:    filepath.Join(srcDir, "nonexistent.txt"),
 			setup:   func() {},
@@ -609,5 +623,25 @@ func TestShowDiff(t *testing.T) {
 	err = showDiff(file1.Name(), file2.Name())
 	if err != nil {
 		t.Errorf("showDiff() error = %v", err)
+	}
+}
+
+func TestRemoveRejectsSiblingPrefixAndRoot(t *testing.T) {
+	srcDir, dstDir, cleanup := createTempDirs(t)
+	defer cleanup()
+
+	origSource, origDest := sourceDir, destinationDir
+	defer func() {
+		sourceDir, destinationDir = origSource, origDest
+	}()
+	sourceDir, destinationDir = srcDir, dstDir
+
+	// A sibling directory sharing sourceDir as a string prefix must be rejected,
+	// as must sourceDir itself (which would otherwise delete destinationDir).
+	if err := remove(srcDir + "-sibling/file.txt"); err == nil || !strings.Contains(err.Error(), "within source directory") {
+		t.Errorf("remove(sibling prefix) = %v, want rejection", err)
+	}
+	if err := remove(srcDir); err == nil || !strings.Contains(err.Error(), "within source directory") {
+		t.Errorf("remove(sourceDir) = %v, want rejection", err)
 	}
 }

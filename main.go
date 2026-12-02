@@ -194,19 +194,29 @@ func addPaths(patterns []string) error {
 	return firstErr
 }
 
+func relWithinSource(path string) (absPath, relPath string, err error) {
+	absSource, err := filepath.Abs(sourceDir)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid source directory: %w", err)
+	}
+	absPath, err = filepath.Abs(path)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid path: %w", err)
+	}
+	relPath, err = filepath.Rel(absSource, absPath)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get relative path: %w", err)
+	}
+	if !filepath.IsLocal(relPath) || relPath == "." {
+		return "", "", fmt.Errorf("path must be within source directory %s", sourceDir)
+	}
+	return absPath, relPath, nil
+}
+
 func remove(path string) error {
-	absPath, err := filepath.Abs(path)
+	_, relPath, err := relWithinSource(path)
 	if err != nil {
-		return fmt.Errorf("invalid path: %w", err)
-	}
-
-	if !strings.HasPrefix(absPath, sourceDir) {
-		return fmt.Errorf("path must be within source directory %s", sourceDir)
-	}
-
-	relPath, err := filepath.Rel(sourceDir, absPath)
-	if err != nil {
-		return fmt.Errorf("failed to get relative path: %w", err)
+		return err
 	}
 
 	destPath := filepath.Join(destinationDir, relPath)
@@ -257,13 +267,9 @@ func removeDirectory(dirPath string) error {
 }
 
 func add(path string) error {
-	absPath, err := filepath.Abs(path)
+	absPath, _, err := relWithinSource(path)
 	if err != nil {
-		return fmt.Errorf("invalid path: %w", err)
-	}
-
-	if !strings.HasPrefix(absPath, sourceDir) {
-		return fmt.Errorf("path must be within source directory %s", sourceDir)
+		return err
 	}
 
 	info, err := os.Stat(absPath)
