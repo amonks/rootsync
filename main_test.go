@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,50 +10,73 @@ import (
 	"time"
 )
 
-func TestMain(m *testing.M) {
-	code := m.Run()
-	os.Exit(code)
-}
-
-func createTempDirs(t *testing.T) (string, string, func()) {
+func createTempDirs(t *testing.T) (string, string) {
 	t.Helper()
-
-	sourceDir, err := os.MkdirTemp("", "rootsync-source-*")
-	if err != nil {
-		t.Fatalf("failed to create temp source dir: %v", err)
-	}
 	// Resolve symlinks so paths are consistent with filepath.Abs
 	// (macOS /var -> /private/var).
-	sourceDir, err = filepath.EvalSymlinks(sourceDir)
-	if err != nil {
-		t.Fatalf("failed to resolve source dir symlinks: %v", err)
+	resolve := func(dir string) string {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("failed to resolve temp dir symlinks: %v", err)
+		}
+		return resolved
 	}
+	return resolve(t.TempDir()), resolve(t.TempDir())
+}
 
-	destDir, err := os.MkdirTemp("", "rootsync-dest-*")
-	if err != nil {
-		os.RemoveAll(sourceDir)
-		t.Fatalf("failed to create temp dest dir: %v", err)
-	}
-	destDir, err = filepath.EvalSymlinks(destDir)
-	if err != nil {
-		t.Fatalf("failed to resolve dest dir symlinks: %v", err)
-	}
+func captureIO(t *testing.T, stdin string, fn func()) string {
+	t.Helper()
 
-	cleanup := func() {
-		os.RemoveAll(sourceDir)
-		os.RemoveAll(destDir)
+	oldStdin := os.Stdin
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create stdin pipe: %v", err)
 	}
+	if _, err := io.WriteString(inW, stdin); err != nil {
+		inW.Close()
+		inR.Close()
+		t.Fatalf("failed to write stdin: %v", err)
+	}
+	inW.Close()
+	os.Stdin = inR
+	defer func() {
+		os.Stdin = oldStdin
+		inR.Close()
+	}()
 
-	return sourceDir, destDir, cleanup
+	oldStdout := os.Stdout
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create stdout pipe: %v", err)
+	}
+	os.Stdout = outW
+
+	var buf bytes.Buffer
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(&buf, outR)
+	}()
+
+	func() {
+		defer func() {
+			outW.Close()
+			os.Stdout = oldStdout
+			<-copied
+			outR.Close()
+		}()
+		fn()
+	}()
+	return buf.String()
 }
 
 func createTestFile(t *testing.T, path, content string) {
 	t.Helper()
-	
+
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatalf("failed to create directory: %v", err)
 	}
-	
+
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatalf("failed to create test file: %v", err)
 	}
@@ -67,7 +89,7 @@ func fileExists(path string) bool {
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()
-	
+
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("failed to read file %s: %v", path, err)
@@ -76,17 +98,14 @@ func readFile(t *testing.T, path string) string {
 }
 
 func TestExpandGlobs(t *testing.T) {
-	sourceDir, _, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	sourceDir, _ := createTempDirs(t)
+
 	createTestFile(t, filepath.Join(sourceDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(sourceDir, "file2.txt"), "content2")
 	createTestFile(t, filepath.Join(sourceDir, "test.go"), "package main")
-	
-	origWd, _ := os.Getwd()
-	defer os.Chdir(origWd)
-	os.Chdir(sourceDir)
-	
+
+	t.Chdir(sourceDir)
+
 	tests := []struct {
 		name     string
 		patterns []string
@@ -118,7 +137,7 @@ func TestExpandGlobs(t *testing.T) {
 			wantErr:  true,
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := expandGlobs(tt.patterns)
@@ -134,29 +153,28 @@ func TestExpandGlobs(t *testing.T) {
 }
 
 func TestCopyFile(t *testing.T) {
-	sourceDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	sourceDir, destDir := createTempDirs(t)
+
 	srcFile := filepath.Join(sourceDir, "test.txt")
 	destFile := filepath.Join(destDir, "test.txt")
 	content := "test content for copy"
-	
+
 	createTestFile(t, srcFile, content)
-	
+
 	err := copyFile(srcFile, destFile)
 	if err != nil {
 		t.Fatalf("copyFile() error = %v", err)
 	}
-	
+
 	if !fileExists(destFile) {
 		t.Error("destination file was not created")
 	}
-	
+
 	gotContent := readFile(t, destFile)
 	if gotContent != content {
 		t.Errorf("file content = %q, want %q", gotContent, content)
 	}
-	
+
 	srcInfo, _ := os.Stat(srcFile)
 	destInfo, _ := os.Stat(destFile)
 	if !srcInfo.ModTime().Equal(destInfo.ModTime()) {
@@ -165,26 +183,25 @@ func TestCopyFile(t *testing.T) {
 }
 
 func TestAddFile(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	testFile := filepath.Join(srcDir, "test.txt")
 	content := "test content"
 	createTestFile(t, testFile, content)
-	
+
 	err := addFile(testFile)
 	if err != nil {
 		t.Fatalf("addFile() error = %v", err)
 	}
-	
+
 	destFile := filepath.Join(destDir, "test.txt")
 	if !fileExists(destFile) {
 		t.Error("file was not added to destination")
 	}
-	
+
 	gotContent := readFile(t, destFile)
 	if gotContent != content {
 		t.Errorf("file content = %q, want %q", gotContent, content)
@@ -192,60 +209,57 @@ func TestAddFile(t *testing.T) {
 }
 
 func TestAddFileAlreadyExists(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	testFile := filepath.Join(srcDir, "test.txt")
 	destFile := filepath.Join(destDir, "test.txt")
-	
+
 	createTestFile(t, testFile, "source content")
 	createTestFile(t, destFile, "dest content")
-	
+
 	err := addFile(testFile)
 	if err == nil {
 		t.Error("addFile() should fail when destination file exists")
 	}
-	
+
 	if !strings.Contains(err.Error(), "destination file already exists") {
 		t.Errorf("error message = %q, want to contain 'destination file already exists'", err.Error())
 	}
 }
 
 func TestAddDirectory(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	testDir := filepath.Join(srcDir, "testdir")
 	createTestFile(t, filepath.Join(testDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(testDir, "subdir", "file2.txt"), "content2")
-	
+
 	err := addDirectory(testDir)
 	if err != nil {
 		t.Fatalf("addDirectory() error = %v", err)
 	}
-	
+
 	if !fileExists(filepath.Join(destDir, "testdir", "file1.txt")) {
 		t.Error("file1.txt was not added")
 	}
-	
+
 	if !fileExists(filepath.Join(destDir, "testdir", "subdir", "file2.txt")) {
 		t.Error("subdir/file2.txt was not added")
 	}
 }
 
 func TestAdd(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	tests := []struct {
 		name    string
 		path    string
@@ -298,17 +312,17 @@ func TestAdd(t *testing.T) {
 			errMsg:  "failed to access path",
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.setup()
-			
+
 			err := add(tt.path)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("add() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			
+
 			if tt.wantErr && tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
 				t.Errorf("error message = %q, want to contain %q", err.Error(), tt.errMsg)
 			}
@@ -317,94 +331,103 @@ func TestAdd(t *testing.T) {
 }
 
 func TestRemove(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	testFile := filepath.Join(srcDir, "test.txt")
 	createTestFile(t, testFile, "content")
 	createTestFile(t, filepath.Join(destDir, "test.txt"), "content")
-	
+
 	err := remove(testFile)
 	if err != nil {
 		t.Fatalf("remove() error = %v", err)
 	}
-	
+
 	if fileExists(filepath.Join(destDir, "test.txt")) {
 		t.Error("file was not removed from destination")
 	}
 }
 
 func TestRemoveDirectory(t *testing.T) {
-	destDir, _, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+	sourceDir = srcDir
+	destinationDir = destDir
+
 	testDir := filepath.Join(destDir, "testdir")
 	createTestFile(t, filepath.Join(testDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(testDir, "subdir", "file2.txt"), "content2")
-	
-	err := removeDirectory(testDir)
-	if err != nil {
-		t.Fatalf("removeDirectory() error = %v", err)
+
+	if err := remove(filepath.Join(srcDir, "testdir")); err != nil {
+		t.Fatalf("remove() error = %v", err)
 	}
-	
+
 	if fileExists(testDir) {
 		t.Error("directory was not removed")
 	}
 }
 
-func TestRemoveNonexistent(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+func TestRemoveSymlinkToDirectory(t *testing.T) {
+	srcDir, destDir := createTempDirs(t)
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
+	targetDir := filepath.Join(t.TempDir(), "target")
+	targetFile := filepath.Join(targetDir, "keep.txt")
+	createTestFile(t, targetFile, "precious")
+
+	linkPath := filepath.Join(destDir, "dirlink")
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	if err := remove(filepath.Join(srcDir, "dirlink")); err != nil {
+		t.Fatalf("remove() error = %v", err)
+	}
+
+	if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+		t.Errorf("symlink %s was not removed (lstat err = %v)", linkPath, err)
+	}
+	if !fileExists(targetFile) {
+		t.Error("symlink target contents were deleted")
+	}
+}
+
+func TestRemoveNonexistent(t *testing.T) {
+	srcDir, destDir := createTempDirs(t)
+
+	sourceDir = srcDir
+	destinationDir = destDir
+
 	testFile := filepath.Join(srcDir, "nonexistent.txt")
-	
+
 	err := remove(testFile)
 	if err == nil {
 		t.Error("remove() should fail for nonexistent destination file")
 	}
-	
+
 	if !strings.Contains(err.Error(), "path does not exist in destination directory") {
 		t.Errorf("error message = %q, want to contain 'path does not exist in destination directory'", err.Error())
 	}
 }
 
 func TestListDestination(t *testing.T) {
-	_, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	_, destDir := createTempDirs(t)
+
 	destinationDir = destDir
-	
+
 	createTestFile(t, filepath.Join(destDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(destDir, "dir1", "file2.txt"), "content2")
-	
-	var buf bytes.Buffer
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-	
-	done := make(chan bool)
-	go func() {
-		io.Copy(&buf, r)
-		done <- true
-	}()
-	
-	err := listDestination()
-	
-	w.Close()
-	<-done
-	os.Stdout = oldStdout
-	
+
+	var err error
+	output := captureIO(t, "", func() {
+		err = listDestination()
+	})
 	if err != nil {
 		t.Fatalf("listDestination() error = %v", err)
 	}
-	
-	output := buf.String()
+
 	if !strings.Contains(output, "file1.txt") {
 		t.Errorf("output should contain file1.txt, got: %q", output)
 	}
@@ -414,59 +437,41 @@ func TestListDestination(t *testing.T) {
 }
 
 func TestPrintTree(t *testing.T) {
-	_, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	_, destDir := createTempDirs(t)
+
 	createTestFile(t, filepath.Join(destDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(destDir, "dir1", "file2.txt"), "content2")
 	createTestFile(t, filepath.Join(destDir, "dir1", "file3.txt"), "content3")
-	
-	var buf bytes.Buffer
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-	
-	done := make(chan bool)
-	go func() {
-		io.Copy(&buf, r)
-		done <- true
-	}()
-	
-	err := printTree(destDir, "", true)
-	
-	w.Close()
-	<-done
-	os.Stdout = oldStdout
-	
+
+	var err error
+	output := captureIO(t, "", func() {
+		err = printTree(destDir, "", true)
+	})
 	if err != nil {
 		t.Fatalf("printTree() error = %v", err)
 	}
-	
-	output := buf.String()
+
 	if !strings.Contains(output, "├── ") && !strings.Contains(output, "└── ") {
 		t.Errorf("output should contain tree characters, got: %q", output)
 	}
 }
 
 func TestAddPaths(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	createTestFile(t, filepath.Join(srcDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(srcDir, "file2.txt"), "content2")
-	
-	origWd, _ := os.Getwd()
-	defer os.Chdir(origWd)
-	os.Chdir(srcDir)
-	
+
+	t.Chdir(srcDir)
+
 	err := addPaths([]string{"*.txt"})
 	if err != nil {
 		t.Fatalf("addPaths() error = %v", err)
 	}
-	
+
 	if !fileExists(filepath.Join(destDir, "file1.txt")) {
 		t.Error("file1.txt was not added")
 	}
@@ -476,26 +481,23 @@ func TestAddPaths(t *testing.T) {
 }
 
 func TestRemovePaths(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	createTestFile(t, filepath.Join(srcDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(srcDir, "file2.txt"), "content2")
 	createTestFile(t, filepath.Join(destDir, "file1.txt"), "content1")
 	createTestFile(t, filepath.Join(destDir, "file2.txt"), "content2")
-	
-	origWd, _ := os.Getwd()
-	defer os.Chdir(origWd)
-	os.Chdir(srcDir)
-	
+
+	t.Chdir(srcDir)
+
 	err := removePaths([]string{"*.txt"})
 	if err != nil {
 		t.Fatalf("removePaths() error = %v", err)
 	}
-	
+
 	if fileExists(filepath.Join(destDir, "file1.txt")) {
 		t.Error("file1.txt was not removed")
 	}
@@ -505,49 +507,23 @@ func TestRemovePaths(t *testing.T) {
 }
 
 func TestSyncDirs(t *testing.T) {
-	srcDir, destDir, cleanup := createTempDirs(t)
-	defer cleanup()
-	
+	srcDir, destDir := createTempDirs(t)
+
 	sourceDir = srcDir
 	destinationDir = destDir
-	
+
 	createTestFile(t, filepath.Join(srcDir, "source_newer.txt"), "source content")
 	time.Sleep(10 * time.Millisecond)
 	createTestFile(t, filepath.Join(destDir, "source_newer.txt"), "dest content")
-	
-	oldStdin := os.Stdin
-	defer func() { os.Stdin = oldStdin }()
-	
-	r, w, _ := os.Pipe()
-	os.Stdin = r
-	
-	go func() {
-		defer w.Close()
-		fmt.Fprintln(w, "n")
-	}()
-	
-	var buf bytes.Buffer
-	oldStdout := os.Stdout
-	r2, w2, _ := os.Pipe()
-	os.Stdout = w2
-	
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-		io.Copy(&buf, r2)
-	}()
 
-	err := syncDirs()
-
-	w2.Close()
-	os.Stdout = oldStdout
-	<-copied
-
+	var err error
+	output := captureIO(t, "n\n", func() {
+		err = syncDirs()
+	})
 	if err != nil {
 		t.Fatalf("syncDirs() error = %v", err)
 	}
-	
-	output := buf.String()
+
 	if !strings.Contains(output, "Checking") {
 		t.Error("output should contain sync information")
 	}
@@ -566,34 +542,13 @@ func TestPromptConfirmation(t *testing.T) {
 		{"empty", "\n", false},
 		{"invalid", "maybe\n", false},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			oldStdin := os.Stdin
-			defer func() { os.Stdin = oldStdin }()
-			
-			r, w, _ := os.Pipe()
-			os.Stdin = r
-			
-			go func() {
-				defer w.Close()
-				w.Write([]byte(tt.input))
-			}()
-			
-			var buf bytes.Buffer
-			oldStdout := os.Stdout
-			r2, w2, _ := os.Pipe()
-			os.Stdout = w2
-			
-			go func() {
-				io.Copy(&buf, r2)
-			}()
-			
-			result := promptConfirmation("Test message")
-			
-			w2.Close()
-			os.Stdout = oldStdout
-			
+			var result bool
+			captureIO(t, tt.input, func() {
+				result = promptConfirmation("Test message")
+			})
 			if result != tt.expected {
 				t.Errorf("promptConfirmation() = %v, want %v", result, tt.expected)
 			}
@@ -602,33 +557,19 @@ func TestPromptConfirmation(t *testing.T) {
 }
 
 func TestShowDiff(t *testing.T) {
-	file1, err := os.CreateTemp("", "test1-*.txt")
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	defer os.Remove(file1.Name())
-	
-	file2, err := os.CreateTemp("", "test2-*.txt")
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	defer os.Remove(file2.Name())
-	
-	file1.WriteString("line1\nline2\n")
-	file1.Close()
-	
-	file2.WriteString("line1\nline2 modified\n")
-	file2.Close()
-	
-	err = showDiff(file1.Name(), file2.Name())
-	if err != nil {
+	dir := t.TempDir()
+	file1 := filepath.Join(dir, "test1.txt")
+	file2 := filepath.Join(dir, "test2.txt")
+	createTestFile(t, file1, "line1\nline2\n")
+	createTestFile(t, file2, "line1\nline2 modified\n")
+
+	if err := showDiff(file1, file2); err != nil {
 		t.Errorf("showDiff() error = %v", err)
 	}
 }
 
 func TestRemoveRejectsSiblingPrefixAndRoot(t *testing.T) {
-	srcDir, dstDir, cleanup := createTempDirs(t)
-	defer cleanup()
+	srcDir, dstDir := createTempDirs(t)
 
 	origSource, origDest := sourceDir, destinationDir
 	defer func() {

@@ -21,7 +21,7 @@ var (
 func init() {
 	flag.StringVar(&sourceDir, "source", "", "source directory")
 	flag.StringVar(&destinationDir, "destination", "", "destination directory")
-	
+
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags] <command> [args...]\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Flags:\n")
@@ -158,7 +158,7 @@ func expandGlobs(patterns []string) ([]string, error) {
 	return paths, nil
 }
 
-func removePaths(patterns []string) error {
+func applyToPaths(patterns []string, verb string, fn func(string) error) error {
 	paths, err := expandGlobs(patterns)
 	if err != nil {
 		return err
@@ -166,33 +166,18 @@ func removePaths(patterns []string) error {
 
 	var firstErr error
 	for _, path := range paths {
-		if err := remove(path); err != nil {
+		if err := fn(path); err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("failed to remove %s: %w", path, err)
+				firstErr = fmt.Errorf("failed to %s %s: %w", verb, path, err)
 			}
-			fmt.Fprintf(os.Stderr, "warning: failed to remove %s: %v\n", path, err)
+			fmt.Fprintf(os.Stderr, "warning: failed to %s %s: %v\n", verb, path, err)
 		}
 	}
 	return firstErr
 }
 
-func addPaths(patterns []string) error {
-	paths, err := expandGlobs(patterns)
-	if err != nil {
-		return err
-	}
-
-	var firstErr error
-	for _, path := range paths {
-		if err := add(path); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("failed to add %s: %w", path, err)
-			}
-			fmt.Fprintf(os.Stderr, "warning: failed to add %s: %v\n", path, err)
-		}
-	}
-	return firstErr
-}
+func removePaths(patterns []string) error { return applyToPaths(patterns, "remove", remove) }
+func addPaths(patterns []string) error    { return applyToPaths(patterns, "add", add) }
 
 func relWithinSource(path string) (absPath, relPath string, err error) {
 	absSource, err := filepath.Abs(sourceDir)
@@ -230,37 +215,14 @@ func remove(path string) error {
 	}
 
 	if info.IsDir() {
-		return removeDirectory(destPath)
+		if err := os.RemoveAll(destPath); err != nil {
+			return fmt.Errorf("failed to remove directory %s: %w", destPath, err)
+		}
+		return nil
 	}
 
 	if err := os.Remove(destPath); err != nil {
 		return fmt.Errorf("failed to remove file: %w", err)
-	}
-
-	return nil
-}
-
-func removeDirectory(dirPath string) error {
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return fmt.Errorf("failed to read directory: %w", err)
-	}
-
-	for _, entry := range entries {
-		path := filepath.Join(dirPath, entry.Name())
-		if entry.IsDir() {
-			if err := removeDirectory(path); err != nil {
-				return err
-			}
-		} else {
-			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("failed to remove file %s: %w", path, err)
-			}
-		}
-	}
-
-	if err := os.Remove(dirPath); err != nil {
-		return fmt.Errorf("failed to remove directory %s: %w", dirPath, err)
 	}
 
 	return nil
